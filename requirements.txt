@@ -1,0 +1,9 @@
+fastapi==0.168.0
+uvicorn[standard]==0.56.0
+groq==1.7.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+slowapi==0.1.10
+limits==5.8.0
+pillow==13.0.0
+python-multipart==0.0.34

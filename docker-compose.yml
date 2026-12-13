@@ -1,0 +1,22 @@
+# Local use. Create .env first:  copy .env.example .env  (then set GROQ_API_KEY).
+# The key is read at runtime from .env; it is never baked into the image (.dockerignore excludes .env).
+# env_file "required: false" needs Docker Compose >= 2.24 (the app starts without a key; analyses return 502).
+services:
+  aislop:
+    build: .
+    image: aislop
+    ports:
+      # Loopback only: Docker-published ports bypass the host firewall. If you put a proxy in front and set
+      # TRUSTED_PROXY_COUNT=1, the port must stay reachable only by that proxy (see README).
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    restart: unless-stopped
+    read_only: true          # the app writes nothing to disk (uploads stay in memory)
+    tmpfs:
+      - /tmp                 # scratch space for libraries; not used for uploads
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
