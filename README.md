@@ -44,7 +44,7 @@ Read from the process environment or `aislop/.env`. Invalid values make the app 
 | `RATE_LIMIT` | `5/minute` | slowapi limit per client IP, shared by `/text` and `/image`. Validated at startup. Requests whose body times out (408), is too large (413) or is abandoned (client hangs up) before the body is complete also spend one unit; a successful analysis spends exactly one. The per-client unit is spent when the request reaches the route (invalid requests that fail schema validation cost nothing). |
 | `NETWORK_RATE_LIMIT` | `60/hour` | Budget per IPv6 /56 network: limits how much Groq spend a single network can cause. Over it: 429 `rate_limited` ("...from your network"). Spent right before the Groq call; also charged for 408/413/abandoned bodies. |
 | `NETWORK_RATE_LIMIT_IPV4` | `200/hour` | Same for an IPv4 /24. Higher than the IPv6 one because a /24 is a small, often shared allocation (campus/NAT): with 60/hour one client could lock its 253 neighbours out. |
-| `CORS_ORIGINS` | (empty) | Comma-separated exact frontend origins (`https://host[:port]`, no path; a trailing slash is stripped, `*` is rejected at startup). Empty = no CORS middleware at all (same-origin, the default). See "Deploying frontend and backend separately". |
+| `CORS_ORIGINS` | (empty) | Comma-separated allowed origins. Empty = no CORS middleware at all (the frontend is same-origin, so none is needed). |
 | `TRUSTED_PROXY_COUNT` | `0` | `0` = ignore `X-Forwarded-For` (use when no proxy). `>0` = read the client IP from it. |
 | `TRUSTED_PROXY_CIDRS` | private ranges + Cloudflare edge ranges (not the Workers egress range) | Proxy networks skipped when walking `X-Forwarded-For` from the right; the first entry outside them is the client. Setting it replaces the default. |
 | `MAX_CONCURRENT_UPLOADS` | `4` | Max `/image` requests in the decode + Groq stage at once (extra ones get 503 `busy`). Held only after the body is fully received, so slow uploads cannot occupy it. |
@@ -150,46 +150,6 @@ The rate limit is only as good as the client IP it sees. The default trust model
 
 ### Security headers
 Every response carries a `Content-Security-Policy` (`default-src 'self'`, `frame-ancestors 'none'`, `style-src 'self'`; the frontend has no inline styles, scripts or handlers), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
-
-### Deploying frontend and backend separately
-The simplest option (and the default) is one service serving both, with `CORS_ORIGINS` empty. If the frontend lives on another origin (e.g. a static host):
-
-1. Backend env: `CORS_ORIGINS=https://<frontend-origin>` - the exact origin (scheme + host [+ port]), no path, no trailing slash; comma-separated for several. On Render set it in the dashboard (`render.yaml` declares it with `sync: false`). Credentials are never allowed; only `POST`/`GET`/`HEAD`/`OPTIONS` and the `Content-Type` header; `Retry-After` is exposed so the frontend can read it on 429/503. CORS headers are on every response for an allowed origin, including errors; preflights are answered without touching the rate limits.
-2. Point the frontend at the backend URL with the `API_BASE_URL` environment variable on the **frontend host** (see "Frontend host settings" below). The browser cannot read environment variables, so a tiny dependency-free Node script (`frontend/scripts/generate-config.mjs`, Node 18+) runs as the host's build command and writes `frontend/config.js` from it. Unset or empty `API_BASE_URL` means same-origin mode, which is what the committed default `config.js` and the Docker image use.
-3. The backend's `Content-Security-Policy` and other security headers only apply to pages the backend itself serves. Configure the static host to send equivalent headers on the frontend pages, with the backend origin allowed in `connect-src`:
-   ```
-   Content-Security-Policy: default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; connect-src 'self' https://<backend-origin>; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
-   X-Content-Type-Options: nosniff
-   Referrer-Policy: no-referrer
-   ```
-4. Rate limiting is unchanged: browsers call the backend directly, so keep `TRUSTED_PROXY_COUNT=1` behind Render's proxy.
-
-#### Frontend host settings
-The repo root is the app root (the folder that contains `backend/` and `frontend/`).
-
-| Setting | Value |
-|---|---|
-| Root directory | repo root (the folder containing `backend/` and `frontend/`) |
-| Build command | `node frontend/scripts/generate-config.mjs` |
-| Publish directory | `frontend` |
-| Environment variable | `API_BASE_URL=https://<backend-origin>` |
-| Backend (other host) | `CORS_ORIGINS=https://<frontend-origin>` |
-
-`API_BASE_URL` must be an origin only: `https://` (plain `http://` is accepted only for `localhost`, `127.0.0.1` and `[::1]`), no path, query, fragment or credentials. A trailing slash is stripped. An invalid value fails the build with a message; an empty one prints a notice and keeps same-origin mode. The script locates `config.js` relative to itself, so the host's working directory does not matter. Set `NODE_VERSION`/the Node version in the host to 18 or newer if its default is older.
-
-- **Render Static Site:** Build Command `node frontend/scripts/generate-config.mjs`, Publish Directory `frontend`, add `API_BASE_URL` under Environment.
-- **Netlify:** Build command `node frontend/scripts/generate-config.mjs`, Publish directory `frontend`, add `API_BASE_URL` under Site configuration, Environment variables.
-- **Vercel:** Framework Preset "Other", Build Command `node frontend/scripts/generate-config.mjs`, Output Directory `frontend`, add `API_BASE_URL` under Settings, Environment Variables.
-- **Cloudflare Pages:** Build command `node frontend/scripts/generate-config.mjs`, Build output directory `frontend`, add `API_BASE_URL` under Settings, Variables.
-
-Set the security headers from step 3 in the host's own header configuration (each host has one; check its documentation for the exact file or setting).
-
-Notes:
-- The backend URL is not a secret: it is visible in the browser's network tab. The variable only avoids editing code per environment.
-- `GROQ_API_KEY` lives only on the backend. Never put it (or any secret) in a frontend environment variable: everything written to `config.js` is public.
-- `CORS_ORIGINS` (set on the backend) must equal the frontend's exact origin; restart or redeploy the backend after changing it.
-- Do not commit a non-default `frontend/config.js`; the build overwrites it on the static host.
-- If the backend is unreachable or CORS is misconfigured, the browser blocks the call and the UI shows "Something went wrong while analyzing. Check your connection and try again." Check the browser console for the CORS error.
 
 ### Measure after deploying (slow bodies)
 Slow/stalled request bodies are cut off by the app (408 after 10 s of silence, 60 s total for images / 15 s for `/text`, minimum 16 KB/s per 10 s window; hanging up early is charged too) and charged to the sender, but it was not verified whether Render's proxy / Cloudflare buffer request bodies before they reach uvicorn. After deploying, open a connection with `Content-Length: 1000` and send only a few bytes, and check from the logs whether the app sees the stalled request at all. Raw idle TCP connections that never send a request are not timed out by uvicorn; `--limit-concurrency 200` is only a backstop for them.

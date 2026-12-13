@@ -52,8 +52,4 @@ services:
         value: 60/hour
       - key: NETWORK_RATE_LIMIT_IPV4
         value: 200/hour
-      # Set the value in the Render dashboard. Use the frontend's exact origin (scheme + host [+ port]),
-      # e.g. https://aislop.example.com - no path, no trailing slash; comma-separated for several.
-      # Leave it empty if the frontend is served by this same service. "*" is rejected at startup.
-      - key: CORS_ORIGINS
-        sync: false
+      # CORS_ORIGINS intentionally unset: the frontend is served from the same origin.

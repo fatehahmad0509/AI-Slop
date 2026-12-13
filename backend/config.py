@@ -1,6 +1,5 @@
 from functools import lru_cache
 import ipaddress
-import re
 from pathlib import Path
 
 from limits import parse_many
@@ -35,8 +34,7 @@ class Settings(BaseSettings):
     groq_vision_model: str = ""
     groq_text_model: str = ""
     rate_limit: str = "5/minute"
-    # Same-origin frontend needs no CORS (empty = no CORS middleware). For a separately hosted frontend:
-    # exact origins, comma-separated, validated and normalised by _valid_cors_origins.
+    # Frontend is served from the same origin, so CORS is off by default (empty = no CORS middleware).
     cors_origins: str = ""
     # 0 = ignore X-Forwarded-For (no proxy in front); >0 = read it, see rate_limit.client_ip_key.
     # Default 0 (fail-closed): without a proxy in front, X-Forwarded-For is client-controlled.
@@ -79,26 +77,6 @@ class Settings(BaseSettings):
         except Exception as exc:  # noqa: BLE001
             raise ValueError(f"invalid rate limit {v!r}; expected e.g. '5/minute'") from exc
         return v
-
-    @field_validator("cors_origins")
-    @classmethod
-    def _valid_cors_origins(cls, v: str) -> str:
-        # A browser Origin is exactly scheme://host[:port] (lowercase, no path, no trailing slash), so
-        # anything else would silently never match. Normalise the harmless cases, fail on the rest.
-        out = []
-        for item in v.split(","):
-            origin = item.strip().rstrip("/")
-            if not origin:
-                continue
-            if origin == "*":
-                raise ValueError("CORS_ORIGINS must list exact origins; '*' is not accepted")
-            if not re.fullmatch(r"https?://[^/\s?#@]+", origin, re.IGNORECASE):
-                raise ValueError(
-                    f"invalid CORS origin {item.strip()!r}; expected scheme://host[:port] with no path, "
-                    "e.g. https://aislop.example.com"
-                )
-            out.append(origin.lower())
-        return ",".join(out)
 
     @field_validator("trusted_proxy_cidrs")
     @classmethod
