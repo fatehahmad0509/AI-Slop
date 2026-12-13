@@ -15,6 +15,10 @@
   // Backend worst case: body read (120 s) + decode + 2 Groq calls (2 x 30 s); keep the client above it.
   var TIMEOUT_MS = 200000;
 
+  // Backend origin from /config.js (generated at build time on a separate static host); '' = same origin.
+  var API_BASE = (window.AISLOP_CONFIG && typeof window.AISLOP_CONFIG.apiBase === 'string')
+    ? window.AISLOP_CONFIG.apiBase.replace(/\/+$/, '') : '';
+
   function $(id) { return document.getElementById(id); }
 
   var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
@@ -419,7 +423,7 @@
   analyzeTextBtn.addEventListener('click', function () {
     var text = textInput.value;
     if (text.trim().length === 0 || Array.from(text).length > MAX_CHARS) return;
-    analyze('/text', {
+    analyze(API_BASE + '/text', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: text })
@@ -430,7 +434,7 @@
     if (!state.file) return;
     var form = new FormData();
     form.append('file', state.file);
-    analyze('/image', { method: 'POST', body: form },
+    analyze(API_BASE + '/image', { method: 'POST', body: form },
       analyzeImageBtn, 'Analyzing...', 'Analyze Image');
   });
 

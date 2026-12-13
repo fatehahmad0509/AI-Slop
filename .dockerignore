@@ -21,6 +21,7 @@ Dockerfile
 docker-compose.yml
 render.yaml
 README.md
+frontend/scripts
 requirements-dev.txt
 pytest.ini
 # Secrets last, so nothing above or below can re-include them.

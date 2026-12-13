@@ -44,14 +44,6 @@ def create_app() -> FastAPI:
     )
     # Outside the body limiter so an exhausted budget / full upload slots reject before any body is read.
     app.add_middleware(UploadGuardMiddleware, paths={"/image", "/text"})
-    if settings.cors_origin_list:  # same-origin frontend needs no CORS; off unless configured
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=settings.cors_origin_list,
-            allow_credentials=False,
-            allow_methods=["POST", "GET", "OPTIONS"],
-            allow_headers=["Content-Type"],
-        )
 
     @app.middleware("http")
     async def access_log(request: Request, call_next):
@@ -67,7 +59,19 @@ def create_app() -> FastAPI:
         return response
 
     register_error_handlers(app)
-    app.add_middleware(CatchAllMiddleware)  # must wrap every other middleware
+    app.add_middleware(CatchAllMiddleware)  # must wrap every middleware that can raise
+    if settings.cors_origin_list:  # same-origin frontend needs no CORS; off unless configured
+        # Outside CatchAll so its 500 (and the guard's early 429/503) carry CORS headers; preflights are
+        # answered here and never reach the guards, the router or the rate limiter.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origin_list,
+            allow_credentials=False,
+            allow_methods=["POST", "GET", "HEAD", "OPTIONS"],
+            allow_headers=["Content-Type"],
+            expose_headers=["Retry-After"],
+            max_age=600,
+        )
     app.add_middleware(SecurityHeadersMiddleware)  # added last = outermost; covers error responses too
     register_rate_limit(app)
 
