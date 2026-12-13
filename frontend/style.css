@@ -383,6 +383,8 @@ button, textarea { font: inherit; color: inherit; }
   font-size: 0.6875rem;
   color: var(--text-muted);
 }
+.gauge__value--real { stroke: #4ade80; }
+.gauge__value--ai { stroke: var(--accent); }
 .no-anim .gauge__value, .no-anim .seg-bar__fill { transition: none; }
 .gauge__pct { color: var(--text); }
 

@@ -77,8 +77,8 @@
   }
 
   function showValues(real, fake) {
+    setGauge('gauge-real', 'gauge-real-pct', 'Real', real);
     setGauge('gauge-ai', 'gauge-ai-pct', 'AI', fake);
-    setGauge('gauge-fake', 'gauge-fake-pct', 'Fake', fake);
     setBar(barReal, realPct, real);
     setBar(barFake, fakePct, fake);
   }
@@ -107,8 +107,8 @@
     // Start from zero (no transition), then on the next frame set the targets so transitions run.
     snapToZero();
     state.countFrame = requestAnimationFrame(function () {
+      setGauge('gauge-real', 'gauge-real-pct', 'Real', real);
       setGauge('gauge-ai', 'gauge-ai-pct', 'AI', fake);
-      setGauge('gauge-fake', 'gauge-fake-pct', 'Fake', fake);
       setBar(barReal, realPct, real);
       setBar(barFake, fakePct, fake);
       var start = null;
@@ -116,8 +116,8 @@
         if (start === null) start = now;
         var t = Math.min(1, (now - start) / COUNT_MS);
         var eased = 1 - Math.pow(1 - t, 3);
+        $('gauge-real-pct').textContent = Math.round(real * eased) + '%';
         $('gauge-ai-pct').textContent = Math.round(fake * eased) + '%';
-        $('gauge-fake-pct').textContent = Math.round(fake * eased) + '%';
         realPct.textContent = Math.round(real * eased) + '%';
         fakePct.textContent = Math.round(fake * eased) + '%';
         if (t < 1) state.countFrame = requestAnimationFrame(tick);
