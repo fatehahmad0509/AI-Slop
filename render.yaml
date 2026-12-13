@@ -4,16 +4,11 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    # --workers 1: rate-limit counters are in memory; more workers would split them.
-    # --limit-concurrency: uvicorn answers plain-text 503 beyond N open connections (hard memory/socket
-    # backstop only; kept well above any legitimate load so stalled bodies cannot trip it. Stalled bodies
-    # are cut off in-app by the idle/total/min-rate body limits and charged to the sender's budget).
-    # --forwarded-allow-ips: only private-range peers (Render's proxy hop) may rewrite scope["client"]
-    # from X-Forwarded-For; the app itself walks the header from the right (TRUSTED_PROXY_CIDRS).
+    # --workers 1: the rate-limit counters live in memory, more workers would split them.
     startCommand: >-
       uvicorn backend.main:app --host 0.0.0.0 --port $PORT
       --proxy-headers --forwarded-allow-ips="127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" --workers 1
-      --limit-concurrency 200 --timeout-keep-alive 5
+      --timeout-keep-alive 5
     healthCheckPath: /health
     envVars:
       - key: PYTHON_VERSION
@@ -27,29 +22,6 @@ services:
         value: openai/gpt-oss-120b
       - key: RATE_LIMIT
         value: 5/minute
-      # 1 = read client IP from X-Forwarded-For (correct behind Render's proxy).
-      - key: TRUSTED_PROXY_COUNT
-        value: "1"
-      - key: MAX_CONCURRENT_UPLOADS
-        value: "4"
-      # In-app ceiling on in-flight POSTs: JSON 503 here, well below --limit-concurrency 200.
-      - key: MAX_INFLIGHT_POSTS
-        value: "100"
-      - key: MAX_INFLIGHT_BODY_BYTES
-        value: "50331648"
-      - key: GROQ_TIMEOUT_SECONDS
-        value: "30"
-      # Body receive limits: hard total cap, max silence between chunks, min rate per 10 s window.
-      - key: UPLOAD_READ_TIMEOUT_SECONDS
-        value: "120"
-      - key: UPLOAD_IDLE_TIMEOUT_SECONDS
-        value: "10"
-      - key: TEXT_READ_TIMEOUT_SECONDS
-        value: "15"
-      # Per-client limit is RATE_LIMIT, per-network (IPv6 /56) NETWORK_RATE_LIMIT and (IPv4 /24)
-      # NETWORK_RATE_LIMIT_IPV4. There is no app-wide ceiling: set a spend limit in the Groq console.
-      - key: NETWORK_RATE_LIMIT
-        value: 60/hour
-      - key: NETWORK_RATE_LIMIT_IPV4
-        value: 200/hour
-      # CORS_ORIGINS intentionally unset: the frontend is served from the same origin.
+      # Render sits behind Cloudflare: read the client IP from CF-Connecting-IP.
+      - key: BEHIND_CLOUDFLARE
+        value: "true"

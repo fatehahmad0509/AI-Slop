@@ -1,40 +1,38 @@
-import os
+import io
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
+from backend import groq_service
 from backend.config import get_settings
 from backend.main import create_app
-
-# The code default is 0 (fail-closed); tests exercise the proxy path like render.yaml (=1).
-os.environ.setdefault("TRUSTED_PROXY_COUNT", "1")
+from backend.rate_limit import limiter
 
 
 @pytest.fixture(autouse=True)
-def _clean_settings_cache():
+def clean_state(monkeypatch):
+    """Fresh settings and rate-limit counters for every test."""
+    monkeypatch.setenv("BEHIND_CLOUDFLARE", "false")
+    monkeypatch.setenv("RATE_LIMIT", "1000/minute")
+    monkeypatch.setenv("GROQ_TEXT_MODEL", "test-text-model")
+    monkeypatch.setenv("GROQ_VISION_MODEL", "test-vision-model")
     get_settings.cache_clear()
-    yield
-    get_settings.cache_clear()
-
-
-@pytest.fixture(autouse=True)
-def _reset_rate_limiter():
-    """The limiter is a module-level singleton; clear its counters around every test."""
-    from backend.rate_limit import limiter
-
     limiter.reset()
     yield
+    get_settings.cache_clear()
     limiter.reset()
 
 
 @pytest.fixture
 def client():
-    with TestClient(create_app()) as c:
-        yield c
+    # raise_server_exceptions=False: we want to see the 500 response, not a Python exception
+    return TestClient(create_app(), raise_server_exceptions=False)
 
 
 class FakeGroq:
-    """Stand-in for AsyncGroq: returns queued replies (str content or Exception)."""
+    """Replaces the Groq client. Each call returns the next reply (a string, or an Exception to raise)."""
 
     def __init__(self, replies):
         self.replies = list(replies)
@@ -43,41 +41,29 @@ class FakeGroq:
         self.completions = self
 
     async def create(self, **kwargs):
-        from types import SimpleNamespace
-
         self.calls.append(kwargs)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        msg = SimpleNamespace(content=reply)
-        return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
 
 
 @pytest.fixture
 def fake_groq(monkeypatch):
-    """Call fake_groq(replies) to install a mocked Groq client; returns it."""
-    from backend import groq_service
-
-    monkeypatch.setenv("GROQ_TEXT_MODEL", "test-text-model")
-    monkeypatch.setenv("GROQ_VISION_MODEL", "test-vision-model")
-    monkeypatch.setenv("GROQ_API_KEY", "gsk_SECRET_TEST_KEY")
+    """fake_groq(["reply1", ...]) installs a fake Groq client and returns it."""
 
     def install(replies):
-        get_settings.cache_clear()  # pick up env set above even if app was built earlier
         fake = FakeGroq(replies)
-        monkeypatch.setattr(groq_service, "_get_client", lambda: fake)
+        monkeypatch.setattr(groq_service, "get_client", lambda: fake)
         return fake
 
     return install
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_pyfunc_call(pyfuncitem):
-    """Run `async def` tests with asyncio.run (avoids a pytest-asyncio dependency)."""
-    import asyncio
-    import inspect
+def make_image(fmt="PNG", size=(40, 30), mode="RGB") -> bytes:
+    buf = io.BytesIO()
+    Image.new(mode, size, "red").save(buf, format=fmt)
+    return buf.getvalue()
 
-    if inspect.iscoroutinefunction(pyfuncitem.obj):
-        args = {a: pyfuncitem.funcargs[a] for a in pyfuncitem._fixtureinfo.argnames}
-        asyncio.run(pyfuncitem.obj(**args))
-        return True
+
+GOOD_REPLY = '{"real_percent": 30, "fake_percent": 70, "description": "Looks generated."}'

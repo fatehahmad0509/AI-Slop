@@ -1,45 +1,30 @@
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 MAX_TEXT_CHARS = 5000
 
 
 class TextRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    text: str
+    text: str = Field(max_length=MAX_TEXT_CHARS)
 
     @field_validator("text")
     @classmethod
-    def _validate_text(cls, v: str) -> str:
+    def not_blank(cls, v: str) -> str:
         if not v.strip():
-            raise ValueError("text must not be empty or whitespace-only")
-        if len(v) > MAX_TEXT_CHARS:
-            raise ValueError(f"text must be at most {MAX_TEXT_CHARS} characters")
+            raise ValueError("text must not be empty")
         return v
 
 
 class AnalysisResult(BaseModel):
-    real_percent: int = Field(ge=0, le=100)
-    fake_percent: int = Field(ge=0, le=100)
+    """What the API returns. real_percent + fake_percent is always 100."""
+
+    real_percent: int
+    fake_percent: int
     description: str
 
-    @model_validator(mode="after")
-    def _sum_is_100(self) -> "AnalysisResult":
-        if self.real_percent + self.fake_percent != 100:
-            raise ValueError("real_percent and fake_percent must sum to 100")
-        return self
 
+class ModelOutput(BaseModel):
+    """What we accept from the model (loose); turned into AnalysisResult afterwards."""
 
-class LLMRawResult(BaseModel):
-    """Lenient shape of the model's JSON; normalized into AnalysisResult server-side."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    real_percent: float | None = None
-    fake_percent: float | None = None
+    real_percent: float | None = Field(default=None, allow_inf_nan=False)
+    fake_percent: float | None = Field(default=None, allow_inf_nan=False)
     description: str = ""
-
-
-class ErrorResponse(BaseModel):
-    error: str
-    message: str

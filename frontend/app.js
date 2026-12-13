@@ -1,439 +1,405 @@
 'use strict';
 
-(function () {
-  var HINTS = {
-    content: 'Is it AI? Drag and drop a content below, or click to upload to check.',
-    text: 'Is it AI? Paste or type your text below to check.'
-  };
-  var MAX_BYTES = 10 * 1024 * 1024;
-  var MAX_CHARS = 5000;
-  var ALLOWED_TYPES = ['image/png', 'image/jpeg'];
-  var DETAILS_PLACEHOLDER = 'Detailed AI reasoning and analysis insights will appear here after scanning...';
-  var GENERIC_ERROR = 'Something went wrong while analyzing. Check your connection and try again.';
-  var REDUCED_MOTION = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  var COUNT_MS = 900;
-  // Backend worst case: body read (120 s) + decode + 2 Groq calls (2 x 30 s); keep the client above it.
-  var TIMEOUT_MS = 200000;
+/* ---------- Settings ---------- */
 
-  function $(id) { return document.getElementById(id); }
+const MAX_BYTES = 10 * 1024 * 1024; // same limit as the backend (image_utils.py)
+const MAX_CHARS = 5000;
+const ALLOWED_TYPES = ['image/png', 'image/jpeg'];
+// The backend may need up to 2 Groq calls of 30 s each, plus the upload.
+const TIMEOUT_MS = 90000;
+const COUNT_UP_MS = 900;
+const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
-  var hint = $('hint');
-  var dropzone = $('dropzone');
-  var dropPrompt = $('drop-prompt');
-  var preview = $('preview');
-  var previewImg = $('preview-img');
-  var uploadBtn = $('upload-btn');
-  var fileInput = $('file-input');
-  var imageActions = $('image-actions');
-  var fileName = $('file-name');
-  var removeBtn = $('remove-btn');
-  var changeBtn = $('change-btn');
-  var dropTarget = $('drop-target');
-  var results = $('results');
-  var statusEl = $('status');
-  var analyzeImageBtn = $('analyze-image-btn');
-  var textInput = $('text-input');
-  var charCount = $('char-count');
-  var charCountValue = $('char-count-value');
-  var analyzeTextBtn = $('analyze-text-btn');
-  var details = $('details');
-  var errorBox = $('error');
-  var realPct = $('real-pct');
-  var fakePct = $('fake-pct');
-  var barReal = $('bar-real');
-  var barFake = $('bar-fake');
+const HINTS = {
+  content: 'Is it AI? Drag and drop a content below, or click to upload to check.',
+  text: 'Is it AI? Paste or type your text below to check.',
+};
+const DETAILS_PLACEHOLDER = 'Detailed AI reasoning and analysis insights will appear here after scanning...';
+const SERVER_ERROR = 'Something went wrong while analyzing. Please try again.';
+const NETWORK_ERROR = 'Could not reach the server. Check your connection and try again.';
 
-  var state = {
-    tab: 'content',
-    file: null,
-    previewUrl: null,
-    busy: false,
-    controller: null,
-    timer: 0,
-    runId: 0,
-    countFrame: 0
-  };
+/* ---------- DOM references ---------- */
 
-  /* ---------- Results display ---------- */
+const $ = (id) => document.getElementById(id);
 
-  function setGauge(id, pctId, label, value) {
-    var gauge = $(id);
-    gauge.querySelector('.gauge__value').setAttribute('stroke-dasharray', value + ' 100');
-    gauge.setAttribute('aria-label', label + ' score: ' + value + '%');
-    $(pctId).textContent = value + '%';
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+const hint = $('hint');
+
+// Content tab
+const dropzone = $('dropzone');
+const dropTarget = $('drop-target');
+const dropPrompt = $('drop-prompt');
+const preview = $('preview');
+const previewImg = $('preview-img');
+const uploadBtn = $('upload-btn');
+const fileInput = $('file-input');
+const imageActions = $('image-actions');
+const fileName = $('file-name');
+const changeBtn = $('change-btn');
+const removeBtn = $('remove-btn');
+const analyzeImageBtn = $('analyze-image-btn');
+
+// Text tab
+const textInput = $('text-input');
+const charCount = $('char-count');
+const charCountValue = $('char-count-value');
+const statusEl = $('status');
+const analyzeTextBtn = $('analyze-text-btn');
+
+// Results: the "Real" and "AI" scores each have a gauge and a bar
+const results = $('results');
+const details = $('details');
+const errorBox = $('error');
+const realScore = { gauge: $('gauge-real'), gaugeText: $('gauge-real-pct'), bar: $('bar-real'), barText: $('real-pct'), name: 'Real' };
+const aiScore = { gauge: $('gauge-ai'), gaugeText: $('gauge-ai-pct'), bar: $('bar-fake'), barText: $('fake-pct'), name: 'AI' };
+
+/* ---------- State ---------- */
+
+let currentTab = 'content';
+let selectedFile = null;
+let previewUrl = null;
+let busy = false;
+let busyButton = null; // the Analyze button of the running request
+let controller = null; // AbortController of the running request
+let timeoutId = 0;
+let countUpFrame = 0;
+
+const BUTTON_LABELS = { 'analyze-text-btn': 'Analyze Text', 'analyze-image-btn': 'Analyze Image' };
+
+/* ---------- Errors ---------- */
+
+function showError(message) {
+  errorBox.textContent = message;
+}
+
+function clearError() {
+  errorBox.textContent = '';
+}
+
+// Uses the server's message; for 429 it adds how long to wait (Retry-After header, in seconds).
+function describeFailure(response, body) {
+  let message = body && typeof body.message === 'string' && body.message ? body.message : SERVER_ERROR;
+  const wait = parseInt(response.headers.get('Retry-After'), 10);
+  if (response.status === 429 && wait > 0) {
+    if (wait > 90) message += ` Try again in about ${Math.ceil(wait / 60)} minutes.`;
+    else message += ` Try again in ${wait} second${wait === 1 ? '' : 's'}.`;
   }
+  return message;
+}
 
-  function setBar(bar, textEl, value) {
-    bar.querySelector('.seg-bar__fill').style.width = value + '%';
-    bar.setAttribute('aria-valuenow', String(value));
-    textEl.textContent = value + '%';
+/* ---------- Showing results ---------- */
+
+function setScore(score, value) {
+  score.gauge.querySelector('.gauge__value').setAttribute('stroke-dasharray', `${value} 100`);
+  score.gauge.setAttribute('aria-label', `${score.name} score: ${value}%`);
+  score.bar.querySelector('.seg-bar__fill').style.width = `${value}%`;
+  score.bar.setAttribute('aria-valuenow', String(value));
+  setScoreText(score, value);
+}
+
+// The number next to the gauge and bar (animated separately while counting up).
+function setScoreText(score, value) {
+  score.gaugeText.textContent = `${value}%`;
+  score.barText.textContent = `${value}%`;
+}
+
+function toPercent(n) {
+  const value = Math.round(Number(n));
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
+}
+
+// Jump back to 0 without animation, so the next result always grows from 0.
+function resetScores() {
+  cancelAnimationFrame(countUpFrame);
+  results.classList.add('no-anim'); // turns off the CSS transitions
+  setScore(realScore, 0);
+  setScore(aiScore, 0);
+  void results.offsetWidth; // apply the zeros before transitions come back
+  results.classList.remove('no-anim');
+}
+
+function countUp(real, ai) {
+  const start = performance.now();
+  function step(now) {
+    const t = Math.min(1, (now - start) / COUNT_UP_MS);
+    const eased = 1 - Math.pow(1 - t, 3);
+    setScoreText(realScore, Math.round(real * eased));
+    setScoreText(aiScore, Math.round(ai * eased));
+    if (t < 1) countUpFrame = requestAnimationFrame(step);
   }
+  step(start);
+}
 
-  function clamp(n) {
-    n = Math.round(Number(n));
-    if (!isFinite(n)) return 0;
-    return Math.max(0, Math.min(100, n));
+function showResult(result) {
+  const real = toPercent(result.real_percent);
+  const ai = toPercent(result.fake_percent);
+  details.textContent = result.description;
+  details.scrollTop = 0;
+  if (REDUCED_MOTION) {
+    setScore(realScore, real);
+    setScore(aiScore, ai);
+    return;
   }
-
-  function showValues(real, fake) {
-    setGauge('gauge-real', 'gauge-real-pct', 'Real', real);
-    setGauge('gauge-ai', 'gauge-ai-pct', 'AI', fake);
-    setBar(barReal, realPct, real);
-    setBar(barFake, fakePct, fake);
-  }
-
-  // Jump to zero without animating, so the next result always animates up from 0.
-  function snapToZero() {
-    cancelAnimationFrame(state.countFrame);
-    results.classList.add('no-anim');
-    showValues(0, 0);
-    void results.offsetWidth;
-    results.classList.remove('no-anim');
-  }
-
-  // Gauges/bars move via CSS transitions; the numbers count up alongside.
-  function renderResult(result) {
-    var real = clamp(result.real_percent);
-    var fake = clamp(result.fake_percent);
-    cancelAnimationFrame(state.countFrame);
-    details.textContent = String(result.description || '');
-    details.scrollTop = 0;
-
-    if (REDUCED_MOTION) {
-      showValues(real, fake);
-      return;
-    }
-    // Start from zero (no transition), then on the next frame set the targets so transitions run.
-    snapToZero();
-    state.countFrame = requestAnimationFrame(function () {
-      setGauge('gauge-real', 'gauge-real-pct', 'Real', real);
-      setGauge('gauge-ai', 'gauge-ai-pct', 'AI', fake);
-      setBar(barReal, realPct, real);
-      setBar(barFake, fakePct, fake);
-      var start = null;
-      (function tick(now) {
-        if (start === null) start = now;
-        var t = Math.min(1, (now - start) / COUNT_MS);
-        var eased = 1 - Math.pow(1 - t, 3);
-        $('gauge-real-pct').textContent = Math.round(real * eased) + '%';
-        $('gauge-ai-pct').textContent = Math.round(fake * eased) + '%';
-        realPct.textContent = Math.round(real * eased) + '%';
-        fakePct.textContent = Math.round(fake * eased) + '%';
-        if (t < 1) state.countFrame = requestAnimationFrame(tick);
-      })(performance.now());
-    });
-  }
-
-  function resetResults() {
-    snapToZero();
-    details.textContent = DETAILS_PLACEHOLDER;
-    clearError();
-  }
-
-  function showError(message) {
-    errorBox.textContent = message;
-  }
-
-  function clearError() {
-    errorBox.textContent = '';
-  }
-
-  /* ---------- Busy state ---------- */
-
-  function updateButtons() {
-    var text = textInput.value;
-    var len = Array.from(text).length;
-    analyzeTextBtn.disabled = state.busy || text.trim().length === 0 || len > MAX_CHARS;
-    analyzeImageBtn.disabled = state.busy || !state.file;
-    removeBtn.disabled = state.busy;
-    changeBtn.disabled = state.busy;
-    uploadBtn.disabled = state.busy;
-    textInput.readOnly = state.busy;
-  }
-
-  function setBusy(busy, btn, busyLabel, idleLabel) {
-    state.busy = busy;
-    if (btn) {
-      btn.textContent = busy ? busyLabel : idleLabel;
-      btn.classList.toggle('is-loading', busy);
-    }
-    details.setAttribute('aria-busy', busy ? 'true' : 'false');
-    updateButtons();
-  }
-
-  /* ---------- Tabs ---------- */
-
-  function cancelRequest() {
-    state.runId += 1;
-    clearTimeout(state.timer);
-    if (state.controller) { state.controller.abort(); state.controller = null; }
-    if (state.busy) {
-      setBusy(false, analyzeImageBtn, '', 'Analyze Image');
-      analyzeTextBtn.textContent = 'Analyze Text';
-      analyzeTextBtn.classList.remove('is-loading');
-    }
-  }
-
-  function selectTab(name, focus) {
-    var changed = name !== state.tab;
-    tabs.forEach(function (tab) {
-      var active = tab.dataset.tab === name;
-      tab.classList.toggle('is-active', active);
-      tab.setAttribute('aria-selected', active ? 'true' : 'false');
-      tab.tabIndex = active ? 0 : -1;
-      $(tab.getAttribute('aria-controls')).hidden = !active;
-      if (active && focus) tab.focus();
-    });
-    hint.textContent = HINTS[name];
-    state.tab = name;
-    if (changed) {
-      cancelRequest();
-      resetResults();
-    }
-  }
-
-  tabs.forEach(function (tab, i) {
-    tab.addEventListener('click', function () { selectTab(tab.dataset.tab, false); });
-    tab.addEventListener('keydown', function (e) {
-      var next = null;
-      if (e.key === 'ArrowRight') next = tabs[(i + 1) % tabs.length];
-      else if (e.key === 'ArrowLeft') next = tabs[(i - 1 + tabs.length) % tabs.length];
-      else if (e.key === 'Home') next = tabs[0];
-      else if (e.key === 'End') next = tabs[tabs.length - 1];
-      if (next) { e.preventDefault(); selectTab(next.dataset.tab, true); }
-    });
+  resetScores();
+  // Set the real values one frame later so the CSS transitions run from 0.
+  countUpFrame = requestAnimationFrame(() => {
+    setScore(realScore, real);
+    setScore(aiScore, ai);
+    countUp(real, ai);
   });
+}
 
-  /* ---------- Content tab ---------- */
+function resetResults() {
+  resetScores();
+  details.textContent = DETAILS_PLACEHOLDER;
+  clearError();
+}
 
-  function formatSize(bytes) {
-    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
-    return Math.max(1, Math.round(bytes / 1024)) + ' KB';
-  }
+/* ---------- Buttons and busy state ---------- */
 
-  function clearFile() {
-    if (state.previewUrl) { URL.revokeObjectURL(state.previewUrl); state.previewUrl = null; }
-    state.file = null;
-    previewImg.removeAttribute('src');
-    preview.hidden = true;
-    dropPrompt.hidden = false;
-    imageActions.hidden = true;
-    fileName.textContent = '';
-    fileInput.value = '';
-    updateButtons();
-  }
+function charLength(text) {
+  return [...text].length; // counts characters, not UTF-16 units
+}
 
-  function validateFile(file) {
-    if (ALLOWED_TYPES.indexOf(file.type) === -1) {
-      return 'Unsupported file type. Please choose a PNG or JPG image.';
-    }
-    if (file.size === 0) return 'This file is empty. Please choose a different image.';
-    if (file.size > MAX_BYTES) {
-      return 'This image is larger than 10 MB (' + formatSize(file.size) + '). Please choose a smaller file.';
-    }
-    return null;
-  }
+function updateButtons() {
+  const text = textInput.value;
+  analyzeTextBtn.disabled = busy || text.trim() === '' || charLength(text) > MAX_CHARS;
+  analyzeImageBtn.disabled = busy || !selectedFile;
+  uploadBtn.disabled = busy;
+  changeBtn.disabled = busy;
+  removeBtn.disabled = busy;
+  textInput.readOnly = busy;
+}
 
-  function setFile(file) {
-    if (state.busy) {
-      showError('Please wait for the current analysis to finish before choosing another file.');
-      return;
-    }
-    var problem = validateFile(file);
-    if (problem) {
-      fileInput.value = '';
-      showError(problem);
-      return;
-    }
-    clearFile();
-    resetResults();
-    state.file = file;
-    state.previewUrl = URL.createObjectURL(file);
-    previewImg.src = state.previewUrl;
-    preview.hidden = false;
-    dropPrompt.hidden = true;
-    fileName.textContent = file.name + ' (' + formatSize(file.size) + ')';
-    imageActions.hidden = false;
-    updateButtons();
-    analyzeImageBtn.focus();
-  }
-
-  previewImg.addEventListener('error', function () {
-    if (!state.file) return;
-    clearFile();
-    resetResults();
-    showError('This image could not be displayed. Please choose a valid PNG or JPG file.');
-  });
-
-  uploadBtn.addEventListener('click', function () { fileInput.click(); });
-  changeBtn.addEventListener('click', function () { if (!state.busy) fileInput.click(); });
-  dropTarget.addEventListener('click', function (e) {
-    if (!state.busy && !e.target.closest('button')) fileInput.click();
-  });
-  fileInput.addEventListener('change', function () {
-    if (fileInput.files && fileInput.files[0]) setFile(fileInput.files[0]);
-  });
-  removeBtn.addEventListener('click', function () {
-    clearFile();
-    resetResults();
-    uploadBtn.focus();
-  });
-
-  var dragDepth = 0;
-  dropzone.addEventListener('dragenter', function (e) {
-    e.preventDefault();
-    dragDepth += 1;
-    dropzone.classList.add('is-dragover');
-  });
-  dropzone.addEventListener('dragover', function (e) {
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-  });
-  dropzone.addEventListener('dragleave', function () {
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) dropzone.classList.remove('is-dragover');
-  });
-  dropzone.addEventListener('drop', function (e) {
-    e.preventDefault();
-    dragDepth = 0;
-    dropzone.classList.remove('is-dragover');
-    var files = e.dataTransfer && e.dataTransfer.files;
-    if (!files || files.length === 0) return;
-    if (files.length > 1) {
-      showError('Please drop one image at a time.');
-      return;
-    }
-    setFile(files[0]);
-  });
-  // Dropping outside the zone should not navigate away to the file.
-  // Only file drags are blocked, so text can still be dragged into the textarea.
-  function hasFiles(e) {
-    return !!(e.dataTransfer && e.dataTransfer.types &&
-      Array.prototype.indexOf.call(e.dataTransfer.types, 'Files') !== -1);
-  }
-  window.addEventListener('dragover', function (e) { if (hasFiles(e)) e.preventDefault(); });
-  window.addEventListener('drop', function (e) { if (hasFiles(e)) e.preventDefault(); });
-
-  /* ---------- Text tab ---------- */
-
-  function updateCounter() {
-    var len = Array.from(textInput.value).length;
-    charCountValue.textContent = String(len);
-    var over = len > MAX_CHARS;
-    charCount.classList.toggle('is-over', over);
-    var msg = over ? 'Text exceeds ' + MAX_CHARS + ' characters' : '';
-    if (statusEl.textContent !== msg) statusEl.textContent = msg;
-    updateButtons();
-  }
-  textInput.addEventListener('input', updateCounter);
-
-  /* ---------- API ---------- */
-
-  function retryAfterSeconds(response) {
-    var n = parseInt(response.headers.get('Retry-After'), 10);
-    return isFinite(n) && n > 0 ? n : null;
-  }
-
-  function describeFailure(response, body) {
-    var code = body && typeof body.error === 'string' ? body.error : '';
-    var serverMessage = body && typeof body.message === 'string' ? body.message : '';
-    var wait = retryAfterSeconds(response);
-    var waitText = '';
-    if (wait) {
-      if (wait > 90) {
-        var minutes = Math.ceil(wait / 60);
-        waitText = ' Please wait about ' + minutes + ' minutes.';
-      } else {
-        waitText = ' Please wait ' + wait + ' second' + (wait === 1 ? '' : 's') + '.';
-      }
-    }
-    if (response.status === 429) {
-      if (code === 'upload_in_progress' || code === 'request_in_progress') {
-        return 'A previous analysis is still finishing on the server, try again in a few seconds.';
-      }
-      return (serverMessage || 'Too many requests. Please try again later.') + waitText;
-    }
-    if (response.status === 408 || code === 'request_timeout') {
-      return 'The connection was too slow and the request timed out. Please try again.';
-    }
-    if (response.status === 503) {
-      return (code === 'busy' && serverMessage ? serverMessage : 'The service is busy right now. Please try again in a moment.') + waitText;
-    }
-    if (serverMessage) return serverMessage;
-    return GENERIC_ERROR;
-  }
-
-  function isResult(body) {
-    return body && typeof body === 'object' &&
-      typeof body.real_percent === 'number' && typeof body.fake_percent === 'number' &&
-      typeof body.description === 'string';
-  }
-
-  function analyze(url, init, btn, busyLabel, idleLabel) {
-    if (state.busy) return;
-    clearError();
-    snapToZero();
-    state.runId += 1;
-    var runId = state.runId;
-    var controller = new AbortController();
-    state.controller = controller;
-    init.signal = controller.signal;
-    var timedOut = false;
-    state.timer = setTimeout(function () { timedOut = true; controller.abort(); }, TIMEOUT_MS);
-    setBusy(true, btn, busyLabel, idleLabel);
-    details.textContent = 'Analyzing...';
-
-    function stale() { return runId !== state.runId; }
-
-    fetch(url, init).then(function (response) {
-      return response.text().then(function (raw) {
-        var body = null;
-        try { body = JSON.parse(raw); } catch (e) { body = null; }
-        return { response: response, body: body };
-      });
-    }).then(function (out) {
-      if (stale()) return;
-      if (out.response.ok && isResult(out.body)) {
-        renderResult(out.body);
-      } else {
-        details.textContent = DETAILS_PLACEHOLDER;
-        showError(out.response.ok ? GENERIC_ERROR : describeFailure(out.response, out.body));
-      }
-    }).catch(function (err) {
-      if (stale()) return;
-      details.textContent = DETAILS_PLACEHOLDER;
-      if (timedOut) showError('The analysis timed out after ' + (TIMEOUT_MS / 1000) + ' seconds. Please try again.');
-      else if (err && err.name === 'AbortError') return;
-      else showError(GENERIC_ERROR);
-    }).then(function () {
-      if (stale()) return;
-      clearTimeout(state.timer);
-      state.controller = null;
-      setBusy(false, btn, busyLabel, idleLabel);
-      var active = document.activeElement;
-      if (!active || active === document.body || active === btn) btn.focus();
-    });
-  }
-
-  analyzeTextBtn.addEventListener('click', function () {
-    var text = textInput.value;
-    if (text.trim().length === 0 || Array.from(text).length > MAX_CHARS) return;
-    analyze('/text', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: text })
-    }, analyzeTextBtn, 'Analyzing...', 'Analyze Text');
-  });
-
-  analyzeImageBtn.addEventListener('click', function () {
-    if (!state.file) return;
-    var form = new FormData();
-    form.append('file', state.file);
-    analyze('/image', { method: 'POST', body: form },
-      analyzeImageBtn, 'Analyzing...', 'Analyze Image');
-  });
-
-  updateCounter();
+function setBusy(isBusy, button) {
+  busy = isBusy;
+  button.textContent = isBusy ? 'Analyzing...' : BUTTON_LABELS[button.id];
+  button.classList.toggle('is-loading', isBusy);
+  details.setAttribute('aria-busy', String(isBusy));
   updateButtons();
-})();
+}
+
+/* ---------- Tabs ---------- */
+
+function cancelRequest() {
+  clearTimeout(timeoutId);
+  if (controller) controller.abort();
+  controller = null;
+  if (busy) setBusy(false, busyButton);
+}
+
+function selectTab(name, moveFocus) {
+  for (const tab of tabs) {
+    const active = tab.dataset.tab === name;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
+    $(tab.getAttribute('aria-controls')).hidden = !active;
+    if (active && moveFocus) tab.focus();
+  }
+  hint.textContent = HINTS[name];
+  if (name !== currentTab) {
+    currentTab = name;
+    cancelRequest();
+    resetResults();
+  }
+}
+
+tabs.forEach((tab, i) => {
+  tab.addEventListener('click', () => selectTab(tab.dataset.tab, false));
+  // Arrow keys, Home and End move between tabs.
+  tab.addEventListener('keydown', (e) => {
+    const last = tabs.length - 1;
+    const target = { ArrowRight: (i + 1) % tabs.length, ArrowLeft: (i + last) % tabs.length, Home: 0, End: last }[e.key];
+    if (target === undefined) return;
+    e.preventDefault();
+    selectTab(tabs[target].dataset.tab, true);
+  });
+});
+
+/* ---------- Content tab: choosing a file ---------- */
+
+function formatSize(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+// Returns an error message, or '' when the file is fine.
+function checkFile(file) {
+  if (!ALLOWED_TYPES.includes(file.type)) return 'Unsupported file type. Please choose a PNG or JPG image.';
+  if (file.size === 0) return 'This file is empty. Please choose a different image.';
+  if (file.size > MAX_BYTES) return `This image is larger than 10 MB (${formatSize(file.size)}). Please choose a smaller file.`;
+  return '';
+}
+
+function clearFile() {
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = null;
+  selectedFile = null;
+  previewImg.removeAttribute('src');
+  preview.hidden = true;
+  dropPrompt.hidden = false;
+  imageActions.hidden = true;
+  fileName.textContent = '';
+  fileInput.value = '';
+  updateButtons();
+}
+
+function chooseFile(file) {
+  if (busy) {
+    showError('Please wait for the current analysis to finish before choosing another file.');
+    return;
+  }
+  const problem = checkFile(file);
+  if (problem) {
+    fileInput.value = '';
+    showError(problem);
+    return;
+  }
+  clearFile();
+  resetResults();
+  selectedFile = file;
+  previewUrl = URL.createObjectURL(file);
+  previewImg.src = previewUrl;
+  preview.hidden = false;
+  dropPrompt.hidden = true;
+  fileName.textContent = `${file.name} (${formatSize(file.size)})`;
+  imageActions.hidden = false;
+  updateButtons();
+  analyzeImageBtn.focus();
+}
+
+previewImg.addEventListener('error', () => {
+  if (!selectedFile) return;
+  clearFile();
+  resetResults();
+  showError('This image could not be displayed. Please choose a valid PNG or JPG file.');
+});
+
+uploadBtn.addEventListener('click', () => fileInput.click());
+changeBtn.addEventListener('click', () => fileInput.click());
+dropTarget.addEventListener('click', (e) => {
+  if (!busy && !e.target.closest('button')) fileInput.click();
+});
+fileInput.addEventListener('change', () => {
+  if (fileInput.files[0]) chooseFile(fileInput.files[0]);
+});
+removeBtn.addEventListener('click', () => {
+  clearFile();
+  resetResults();
+  uploadBtn.focus();
+});
+
+/* ---------- Content tab: drag and drop ---------- */
+
+let dragDepth = 0; // dragenter/dragleave also fire for child elements, so count them
+
+dropzone.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  dragDepth += 1;
+  dropzone.classList.add('is-dragover');
+});
+dropzone.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
+dropzone.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropzone.classList.remove('is-dragover');
+});
+dropzone.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dropzone.classList.remove('is-dragover');
+  const files = e.dataTransfer.files;
+  if (files.length > 1) showError('Please drop one image at a time.');
+  else if (files.length === 1) chooseFile(files[0]);
+});
+
+// A file dropped outside the zone must not make the browser open it.
+// Only file drags are blocked, so text can still be dragged into the textarea.
+function blockFileDrop(e) {
+  if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault();
+}
+window.addEventListener('dragover', blockFileDrop);
+window.addEventListener('drop', blockFileDrop);
+
+/* ---------- Text tab: character counter ---------- */
+
+function updateCounter() {
+  const length = charLength(textInput.value);
+  const tooLong = length > MAX_CHARS;
+  charCountValue.textContent = String(length);
+  charCount.classList.toggle('is-over', tooLong);
+  statusEl.textContent = tooLong ? `Text exceeds ${MAX_CHARS} characters` : ''; // read out by screen readers
+  updateButtons();
+}
+
+textInput.addEventListener('input', updateCounter);
+
+/* ---------- Calling the API ---------- */
+
+function isResult(body) {
+  return Boolean(body) && typeof body.real_percent === 'number' &&
+    typeof body.fake_percent === 'number' && typeof body.description === 'string';
+}
+
+async function analyze(url, options, button) {
+  clearError();
+  resetScores();
+  details.textContent = 'Analyzing...';
+  setBusy(true, button);
+  busyButton = button;
+
+  const myController = new AbortController();
+  controller = myController;
+  let timedOut = false;
+  timeoutId = setTimeout(() => {
+    timedOut = true;
+    myController.abort();
+  }, TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, { ...options, signal: myController.signal });
+    const body = await response.json().catch(() => null); // null when the reply is not JSON
+    if (controller !== myController) return; // cancelled meanwhile (tab switch)
+    if (response.ok && isResult(body)) {
+      clearError(); // drop a "please wait" message shown while this request ran
+      showResult(body);
+    } else {
+      details.textContent = DETAILS_PLACEHOLDER;
+      showError(response.ok ? SERVER_ERROR : describeFailure(response, body));
+    }
+  } catch (err) {
+    if (controller !== myController) return;
+    details.textContent = DETAILS_PLACEHOLDER;
+    showError(timedOut ? `The analysis timed out after ${TIMEOUT_MS / 1000} seconds. Please try again.` : NETWORK_ERROR);
+  }
+
+  clearTimeout(timeoutId);
+  controller = null;
+  setBusy(false, button);
+  // Give focus back to the button if the disabled state made the page lose it.
+  if (document.activeElement === document.body || document.activeElement === button) button.focus();
+}
+
+analyzeTextBtn.addEventListener('click', () => {
+  const text = textInput.value;
+  if (text.trim() === '' || charLength(text) > MAX_CHARS) return;
+  analyze('/text', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  }, analyzeTextBtn);
+});
+
+analyzeImageBtn.addEventListener('click', () => {
+  if (!selectedFile) return;
+  const form = new FormData();
+  form.append('file', selectedFile);
+  analyze('/image', { method: 'POST', body: form }, analyzeImageBtn);
+});
+
+/* ---------- Start ---------- */
+
+updateCounter();

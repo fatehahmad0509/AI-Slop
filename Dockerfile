@@ -23,16 +23,11 @@ USER appuser
 
 EXPOSE 8000
 
-# GET /health never calls Groq, is not rate limited and does not spend budget.
+# GET /health never calls Groq and is not rate limited.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/health' % os.environ.get('PORT', '8000'), timeout=3)"]
 
-# Proxy handling: TRUSTED_PROXY_COUNT is unset here, so the app default 0 applies (X-Forwarded-For
-# ignored; correct when the container is reached directly). uvicorn's own --proxy-headers stays at
-# its default (FORWARDED_ALLOW_IPS="127.0.0.1,::1"); that setting only affects uvicorn's client
-# address/scheme (scope["client"], which the app uses as the fallback peer), never use "*" (uvicorn
-# then takes the client-controlled left-most X-Forwarded-For entry). The rate-limit key comes from
-# TRUSTED_PROXY_COUNT (and TRUSTED_PROXY_CIDRS). With TRUSTED_PROXY_COUNT=1 the container port must
-# be reachable only from the proxy; see README.
+# BEHIND_CLOUDFLARE is unset here, so the default false applies (CF-Connecting-IP is ignored; correct when
+# the container is reached directly). Set it to true only behind Cloudflare.
 # --workers 1: rate-limit counters live in memory. "exec" lets uvicorn receive SIGTERM directly.
-CMD ["sh", "-c", "exec uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --limit-concurrency 200 --timeout-keep-alive 5"]
+CMD ["sh", "-c", "exec uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --timeout-keep-alive 5"]

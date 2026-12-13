@@ -1,15 +1,15 @@
 from fastapi import APIRouter, Request
 
 from .. import groq_service
-from ..cancel import run_until_disconnect
-from ..rate_limit import analysis_limit, spend_shared_budgets
+from ..rate_limit import analysis_limit
 from ..schemas import AnalysisResult, TextRequest
+
+MAX_TEXT_BODY_BYTES = 64 * 1024
 
 router = APIRouter()
 
 
-@router.post("/text", response_model=AnalysisResult)
+@router.post("/text", response_model=AnalysisResult, max_body_size=MAX_TEXT_BODY_BYTES)
 @analysis_limit
 async def analyze_text(request: Request, body: TextRequest) -> AnalysisResult:
-    spend_shared_budgets(request)  # network unit: only for a valid body, right before Groq
-    return await run_until_disconnect(request, groq_service.analyze_text(body.text))
+    return await groq_service.analyze_text(body.text)
